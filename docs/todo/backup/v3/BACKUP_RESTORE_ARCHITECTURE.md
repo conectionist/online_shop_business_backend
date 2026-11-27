@@ -1,0 +1,737 @@
+# Backup & Restore — Architecture
+
+**Status:** Proposed
+**Date:** 2026-11-15
+**Applies to:** `online_shop_business_backend` (engine, worker, API) and `online_shop_business_frontend` (admin UI, maintenance page)
+**Supersedes:** `docs/todo/BACKUP_RESTORE_IMPLEMENTATION_PLAN.md` and `docs/todo/BACKUP_RESTORE_ASYNC_WORKER_PLAN.md`
+**Companion:** `BACKUP_RESTORE_PHASED_PLAN.md` (implementation phases and disaster-recovery tests)
+
+---
+
+## 1. Goals
+
+An admin can, from the admin panel:
+
+- create a backup manually
+- schedule automatic backups
+- see all available backups
+- delete one or more backups
+- restore a backup
+
+Priorities, in order:
+
+1. **A restore never leaves the shop in a bad state.** Every failure ends in one of three places: nothing happened, the shop was automatically put back exactly as it was, or the shop is parked on a maintenance page with recovery resumable. Customers never see a half-restored shop.
+2. Restores and backups work the same with or without Docker.
+3. Complexity is acceptable where it buys reliability.
+
+### In scope
+
+- The MySQL database, as a logical SQL dump.
+- The upload directory (`UPLOAD_FOLDER`): `products/` and `categories/`.
+
+### Out of scope
+
+- Docker images, volumes and compose files.
+- Secrets and environment (`.env`, JWT secret, VAPID keys).
+- Files on the frontend host (logo, payment icons, legal pages).
+- `uploads/staging/` (transient upload staging) and Redis (cache only; flushed after a restore).
+
+---
+
+## 2. The core idea: never restore in place
+
+The classic restore drops live data and loads the backup over it. If anything fails halfway, the system is broken, and the only way back is a second risky restore.
+
+This design does not do that. A restore has two parts:
+
+1. **Prepare** (shop fully live): the backup is loaded into a *side copy* — a scratch database and a scratch upload directory — then migrated and verified. This is the long, failure-prone part, and it touches nothing live.
+2. **Swap** (shop gated for seconds): the side copy and the live copy trade places by *rename*. The previous live data is kept, intact, under a `_prev` name.
+
+Consequences:
+
+- A failure during prepare means deleting the scratch copy. The shop never noticed.
+- A failure during or after the swap is undone by the same renames in reverse. That is exact and takes seconds.
+- The API process never shuts down or restarts. The database name does not change, so its connection pool stays valid.
+
+### 2.1 Database swap
+
+All tables are InnoDB. MySQL executes a multi-table `RENAME TABLE` as one atomic statement, and it can move tables between databases on the same server:
+
+```sql
+RENAME TABLE
+  `shop`.`produse`        TO `shop_bkprev`.`produse`,
+  `shop_bkstage`.`produse` TO `shop`.`produse`,
+  `shop`.`comenzi`        TO `shop_bkprev`.`comenzi`,
+  `shop_bkstage`.`comenzi` TO `shop`.`comenzi`,
+  ... -- every table, in one statement
+```
+
+Rollback is the mirror statement.
+
+**Verified on 2026-11-15** against `db/schema.sql` (17 tables, 17 foreign keys) on MySQL 8.0.46:
+
+| Check | Result |
+|---|---|
+| Swap of all tables in one statement | 0.2 s |
+| Foreign keys after swap | All point inside their own database (live→live, prev→prev) |
+| Statement with one bad table name | Error; no table moved |
+| Reverse swap | Restores the original layout, foreign keys intact |
+
+Limits of that check: it ran on 8.0, not the production 8.4, and on the base schema rather than the fully migrated one. Phase 0 of the plan repeats it in CI on 8.4 with all migrations applied.
+
+Restrictions that the engine checks before every restore:
+
+- No triggers or views in the schema (a cross-database rename refuses tables with triggers).
+- The DB user has privileges on the three helper databases (section 9.1).
+
+### 2.2 Upload swap
+
+The upload directory may be a bind mount, so the directory itself cannot be renamed. Its top-level entries can. Staging and previous copies live *inside* the upload root so they are on the same filesystem:
+
+```
+uploads/
+├── products/               ← live
+├── categories/             ← live
+├── staging/                ← untouched by backup and restore
+├── .restore-<job>/         ← extracted + verified side copy
+│   ├── products/
+│   └── categories/
+└── .prev-<job>/            ← previous live entries after the swap
+```
+
+The swap is two renames per entry (`products → .prev-<job>/products`, `.restore-<job>/products → products`). These are not atomic as a group, which is why every step is journaled (section 6.3).
+
+Dot-directories are excluded from static file serving.
+
+---
+
+## 3. Components
+
+One engine, three ways to drive it.
+
+```mermaid
+flowchart LR
+    subgraph Browser
+        ADM[Admin panel]
+        CUS[Customer shop]
+    end
+
+    subgraph Backend host
+        API[FastAPI API<br/>admin endpoints + maintenance gate]
+        WRK[Backup worker<br/>python -m app.backup.worker]
+        CLI[CLI<br/>python -m app.backup.cli]
+        ENG[[Backup engine<br/>app/backup/]]
+        BK[(Backups directory<br/>archives, jobs, control, settings)]
+        UP[(Upload directory)]
+        DB[(MySQL<br/>live + stage + prev)]
+        RD[(Redis cache)]
+    end
+
+    ADM -->|HTTPS| API
+    CUS -->|HTTPS| API
+    API -->|enqueue job files, read status| BK
+    WRK -->|poll jobs, write progress, gate, journal| BK
+    WRK --> ENG
+    CLI --> ENG
+    ENG --> DB
+    ENG --> UP
+    ENG --> RD
+    ENG --> BK
+    API --> DB
+    API --> UP
+    API --> RD
+```
+
+| Component | Responsibility |
+|---|---|
+| **Engine** (`app/backup/`) | All backup, verify, restore, rollback and recovery logic. A library with no web dependencies. |
+| **Worker** | A long-lived process from the same image/codebase. Runs jobs one at a time, runs the schedule, applies retention, runs crash recovery on start. |
+| **API** | Stays up throughout. Authenticates admins, enqueues jobs, reports progress, and enforces the maintenance gate towards customers. Does no backup work itself. |
+| **CLI** | Same engine, for when the API cannot start. Disaster recovery must not depend on the thing being recovered. |
+| **Admin UI** | A "Backup-uri" card under *Operațiuni avansate*. |
+| **Maintenance page** | Customer-facing page shown while the gate is closed. |
+
+### Why a separate worker and not the API process
+
+- The API runs one uvicorn worker with 1 CPU and 1 GB. Dumping, compressing and hashing would compete with customers.
+- A job survives an API redeploy or crash.
+- The schedule needs exactly one long-lived loop, independent of how many API workers exist.
+
+### Why not a separate service with its own UI
+
+- It would need its own authentication, its own deployment and its own way to tell customers about maintenance.
+- The API has to stay up anyway, so it remains the single place that talks to browsers.
+
+### Why state lives in files and not in the database
+
+- The database is the thing being replaced. Job progress stored in it would vanish mid-restore.
+- A backup list stored in the database would roll back with a restore: restoring an old backup would make newer backups disappear.
+- Redis is optional in this codebase (the API degrades without it), so it cannot be a hard dependency.
+
+---
+
+## 4. Backups directory
+
+`BACKUP_DIR` is shared by the API and the worker (a bind mount in Docker, a plain directory otherwise).
+
+```
+backups/
+├── archives/
+│   └── 20261115T183000Z-manual-a1b2/     ← one directory per backup
+│       ├── manifest.json                 ← written last; no manifest = not a backup
+│       ├── database.sql.gz
+│       └── uploads.tar
+├── tmp/
+│   └── <backup_id>.partial/              ← in-progress backup, removed on crash
+├── jobs/
+│   ├── queue/<job_id>.json               ← written by API or scheduler
+│   ├── current.json                      ← progress of the running job
+│   └── history/<job_id>.json             ← finished jobs (bounded)
+├── control/
+│   ├── worker.lock                       ← flock held by the worker process
+│   ├── worker-heartbeat.json
+│   ├── backup-active.json                ← present while a backup runs
+│   ├── gate.json                         ← maintenance gate
+│   ├── api-ack.json                      ← API's drain acknowledgement
+│   └── restore-journal.json              ← write-ahead journal of a restore
+└── settings.json                         ← schedule and retention
+```
+
+Rules for every file in this tree:
+
+- **Atomic writes:** write to a temp file, `fsync`, rename over the target, `fsync` the directory. A reader never sees a half-written file.
+- **Locking:** the worker holds an OS `flock` on `worker.lock`. The kernel releases it when the process dies, so there are no stale locks and no PID checks.
+- **IDs:** backup and job IDs match a strict pattern (`^[0-9A-Za-z-]{8,64}$`); nothing from a request is ever used as a path without that check.
+
+### 4.1 Manifest
+
+```json
+{
+  "format_version": 1,
+  "backup_id": "20261115T183000Z-manual-a1b2",
+  "type": "manual",
+  "label": "before price update",
+  "created_at": "2026-11-15T18:30:00Z",
+  "app_version": "6.4.0",
+  "alembic_revision": "021",
+  "mysql_version": "8.4.3",
+  "database": { "file": "database.sql.gz", "sha256": "…", "bytes": 1834221, "tables": 23 },
+  "uploads":  { "file": "uploads.tar", "sha256": "…", "bytes": 734003200, "files": 4120 },
+  "verification": { "level": "drill", "at": "2026-11-15T18:34:10Z", "ok": true },
+  "pinned": false
+}
+```
+
+`type` is one of `manual`, `scheduled`, `pre-restore`, `imported`.
+
+---
+
+## 5. Backup
+
+Backups run online. The shop is not put into maintenance.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Admin
+    participant API
+    participant FS as Backups directory
+    participant W as Worker
+    participant DB as MySQL
+    participant UP as Upload directory
+
+    Admin->>API: POST /admin/backups
+    API->>FS: write jobs/queue/job.json
+    API-->>Admin: 202 Accepted with job id
+    W->>FS: pick up job, write jobs/current.json
+    W->>W: preflight checks disk space, tools, privileges
+    W->>FS: create control/backup-active.json
+    Note over API,UP: While backup-active exists the API moves deleted image folders to uploads/.trash instead of removing them
+    W->>DB: mysqldump --single-transaction
+    DB-->>W: consistent snapshot stream
+    W->>FS: tmp/id.partial/database.sql.gz
+    W->>UP: read products and categories
+    W->>FS: tmp/id.partial/uploads.tar
+    W->>FS: write manifest.json with checksums, fsync
+    W->>FS: rename tmp/id.partial to archives/id
+    W->>FS: remove control/backup-active.json
+    W->>UP: empty uploads/.trash
+    W->>FS: move job to jobs/history as succeeded
+    loop every 2 seconds
+        Admin->>API: GET /admin/backups/jobs/current
+        API->>FS: read jobs/current.json
+        API-->>Admin: progress
+    end
+```
+
+Key points:
+
+- **Database consistency:** `mysqldump --single-transaction` reads one InnoDB snapshot. Flags: `--routines --triggers --no-tablespaces --set-gtid-purged=OFF --hex-blob`, no `CREATE DATABASE`/`USE`, so the dump loads into any database name.
+- **Files vs. database consistency:** the dump is taken first, files second. Files added after the dump are harmless extras. Files deleted after the dump would be missing, so physical deletes are deferred while `backup-active.json` exists. This needs the ~20 scattered `shutil.rmtree` call sites to go through one helper.
+- **Dump integrity:** the worker checks the exit code of every process in the pipe and the `-- Dump completed` trailer. A truncated dump is never published.
+- **Publish is atomic:** the backup appears in `archives/` only by the final rename. Anything in `tmp/` is garbage after a crash.
+- **Memory:** everything is streamed; nothing is held in memory.
+
+### 5.1 Backup lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Queued
+    Queued --> Running: worker picks job
+    Running --> Published: manifest written and renamed
+    Running --> Failed: any error or crash
+    Failed --> [*]: partial directory removed
+    Published --> Verified: checksum or drill passed
+    Published --> Damaged: checksum mismatch or manifest unreadable
+    Verified --> Damaged: later checksum mismatch
+    Verified --> Deleted: admin or retention
+    Published --> Deleted: admin or retention
+    Damaged --> Deleted: admin
+    Deleted --> [*]
+```
+
+### 5.2 Verification
+
+| Level | What it does | When |
+|---|---|---|
+| **Checksum** | Recomputes SHA-256 of both artifacts against the manifest. | After every backup; before every restore; on demand. |
+| **Drill** | Runs the full *prepare* phase of a restore (load into scratch, migrate, verify, extract files) and then discards it. | After scheduled backups (configurable); on demand ("Verifică"). |
+
+A drill is a real restore test that never touches live data. It falls out of the design for free.
+
+### 5.3 Schedule and retention
+
+`settings.json`:
+
+```json
+{
+  "schedule": { "enabled": true, "times": ["03:30"], "days": ["mon","tue","wed","thu","fri","sat","sun"], "timezone": "Europe/Bucharest" },
+  "retention": { "keep_last": 7, "keep_weekly": 4, "keep_pre_restore_days": 14 },
+  "verify_after_scheduled": "drill"
+}
+```
+
+```mermaid
+flowchart TD
+    T([Worker tick every 30 s]) --> D{Schedule enabled<br/>and a run is due?}
+    D -- no --> T
+    D -- yes --> R{Another job running<br/>or restore journal present?}
+    R -- yes --> DEF[Defer to next tick] --> T
+    R -- no --> B[Run backup]
+    B --> OK{Backup published?}
+    OK -- no --> AL[Record failure, alert admins] --> T
+    OK -- yes --> V[Verify per settings]
+    V --> VOK{Verification passed?}
+    VOK -- no --> MD[Mark damaged, alert admins] --> T
+    VOK -- yes --> RET[Apply retention]
+    RET --> G{Would deletion remove<br/>the newest verified backup,<br/>a pinned backup, or a young<br/>pre-restore backup?}
+    G -- yes --> SK[Skip that backup]
+    G -- no --> DEL[Delete expired backups]
+    SK --> T
+    DEL --> T
+```
+
+- A run missed because the server was off is caught up once on start, if it is less than 24 h late.
+- Retention runs only after a *successful, verified* backup. A failing backup never causes older good backups to be deleted.
+
+---
+
+## 6. Restore
+
+### 6.1 Happy path
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Admin
+    participant API
+    participant FS as Backups directory
+    participant W as Worker
+    participant DB as MySQL
+    participant UP as Upload directory
+    participant R as Redis
+
+    Admin->>API: POST /admin/backups/id/restore with typed confirmation
+    API->>FS: write jobs/queue/job.json
+    API-->>Admin: 202 Accepted
+
+    rect rgb(232, 245, 233)
+    Note over API,R: PREPARE - shop fully live
+    W->>FS: create restore-journal.json in state PREPARING
+    W->>W: preflight and checksum verification
+    W->>DB: create shop_bkstage and load dump
+    W->>DB: alembic upgrade head on shop_bkstage
+    W->>DB: verify stage schema and tables
+    W->>UP: extract to .restore-job and verify files
+    W->>FS: journal READY
+    end
+
+    rect rgb(255, 243, 224)
+    Note over API,R: GATE and SWAP - shop on maintenance page
+    W->>FS: write gate.json with nonce, journal GATE_CLOSING
+    API->>API: reject new requests with 503, wait for in-flight to finish
+    API->>FS: write api-ack.json with same nonce
+    W->>FS: journal DRAINED
+    W->>DB: re-check live alembic head, copy admins and sessions into stage
+    W->>FS: journal SWAPPING_DB
+    W->>DB: one atomic RENAME TABLE, live to prev and stage to live
+    W->>FS: journal SWAPPING_FILES
+    W->>UP: rename live entries to .prev-job, staged entries to live
+    W->>FS: journal FLUSHING_CACHE
+    W->>R: flush cache keys
+    W->>FS: journal VERIFYING
+    W->>API: GET /health/deep
+    API-->>W: database, schema and files ok
+    W->>FS: journal COMMITTED
+    W->>FS: remove gate.json
+    end
+
+    rect rgb(227, 242, 253)
+    Note over API,R: FINALIZE - shop live on restored data
+    W->>FS: archive shop_bkprev and .prev-job as a pre-restore backup
+    W->>DB: drop shop_bkprev
+    W->>UP: remove .prev-job
+    W->>FS: delete journal, job succeeded
+    end
+
+    API-->>Admin: restore finished
+```
+
+Notes:
+
+- **Typed confirmation:** the admin types the backup ID and re-enters their password.
+- **The pre-restore backup** is the previous live state, turned into a normal backup after the fact. "Undo the restore" is simply restoring it. It costs no downtime because the data is already sitting in `_prev`.
+- **Admin accounts and sessions:** by default the current `admins` and `refresh_tokens` tables are copied into the stage database after the gate closes. Without this, a restore would bring back old admin passwords and log the admin out mid-operation. The option is turned off when restoring onto a different server.
+- **Deep health check** goes through the API's own connection pool, so it proves the *running API* works on the restored data: a query per core table, `alembic current == head`, and a sample of image files resolving on disk.
+
+### 6.2 Restore state machine
+
+The journal records one of these states. `COMMITTED` is the point of no return.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PREPARING
+    PREPARING --> READY: stage database and files verified
+    PREPARING --> FAILED_CLEAN: any error, scratch discarded
+
+    READY --> GATE_CLOSING: gate written
+    GATE_CLOSING --> DRAINED: API acknowledged with nonce
+    GATE_CLOSING --> ABORTED: no acknowledgement in time
+
+    DRAINED --> SWAPPING_DB
+    DRAINED --> ABORTED: head mismatch or carry-over failed
+    SWAPPING_DB --> SWAPPING_FILES: atomic rename done
+    SWAPPING_FILES --> FLUSHING_CACHE: directory renames done
+    FLUSHING_CACHE --> VERIFYING
+    VERIFYING --> COMMITTED: deep health check passed
+
+    SWAPPING_DB --> ROLLING_BACK: error
+    SWAPPING_FILES --> ROLLING_BACK: error
+    FLUSHING_CACHE --> ROLLING_BACK: error
+    VERIFYING --> ROLLING_BACK: check failed
+
+    ROLLING_BACK --> ROLLED_BACK: reverse renames done and verified
+    ROLLING_BACK --> ROLLBACK_BLOCKED: cannot complete
+    ROLLBACK_BLOCKED --> ROLLING_BACK: retry with backoff
+
+    COMMITTED --> FINALIZING: gate opened
+    FINALIZING --> DONE: pre-restore backup archived, prev dropped
+    FINALIZING --> DONE_WITH_WARNING: archive failed, prev kept for retry
+
+    ABORTED --> [*]: gate opened, nothing changed
+    FAILED_CLEAN --> [*]: shop never gated
+    ROLLED_BACK --> [*]: gate opened, shop as before
+    DONE --> [*]
+    DONE_WITH_WARNING --> [*]
+```
+
+What the shop looks like in each terminal state:
+
+| Terminal state | Shop data | Gate | Admin sees |
+|---|---|---|---|
+| `FAILED_CLEAN` | Unchanged | Never closed | "Restore failed during preparation: *reason*" |
+| `ABORTED` | Unchanged | Reopened | "Restore aborted before any change: *reason*" |
+| `ROLLED_BACK` | Exactly as before | Reopened | "Restore failed and was undone: *reason*" |
+| `DONE` | Restored | Open | "Restore complete. Previous state saved as backup *id*" |
+| `DONE_WITH_WARNING` | Restored | Open | "Restore complete. Saving the previous state is still pending" |
+| `ROLLBACK_BLOCKED` (not terminal) | Unknown until resolved | **Closed** | Alert: "Shop is in maintenance; recovery is retrying" |
+
+`ROLLBACK_BLOCKED` is the honest limit of the design. If MySQL itself is down, nothing can restore service. The shop stays on the maintenance page rather than serving mixed data, admins are alerted, and recovery resumes on its own when the dependency returns.
+
+### 6.3 Journal and crash recovery
+
+Before each step the worker writes the *intent* to `restore-journal.json` (atomic write, fsynced). Every step is idempotent and self-describing:
+
+- **Database:** "did the swap happen?" is answered by looking: `shop_bkprev` contains tables if and only if it did. The rename is atomic, so there is no in-between.
+- **Files:** each entry is in exactly one of `products/`, `.prev-<job>/products/`; the recovery code moves whatever is in the wrong place.
+
+On every worker start (and on every CLI invocation) recovery runs first:
+
+```mermaid
+flowchart TD
+    S([Worker starts]) --> L[Acquire worker.lock]
+    L --> T[Remove tmp/*.partial and stale backup-active.json]
+    T --> J{restore-journal.json<br/>exists?}
+    J -- no --> O{Orphan swap artifacts?<br/>prev database has tables<br/>or .prev directory exists}
+    O -- no --> G0[Remove orphan gate.json if any] --> N([Normal operation])
+    O -- yes --> NA[Close gate, state NEEDS_ATTENTION,<br/>alert admins, wait for CLI doctor]
+    J -- yes --> ST{Journal state}
+    ST -- PREPARING or READY --> C1[Drop stage database,<br/>remove .restore directory,<br/>job FAILED_CLEAN] --> N
+    ST -- GATE_CLOSING or DRAINED --> C2[Discard scratch,<br/>open gate, job ABORTED] --> N
+    ST -- SWAPPING_DB to VERIFYING --> RB[Make sure gate is closed,<br/>then roll back]
+    RB --> RB1[Files: move entries back from .prev]
+    RB1 --> RB2[Database: if prev has tables,<br/>run reverse RENAME]
+    RB2 --> RB3[Flush cache, run deep health check]
+    RB3 --> RBOK{All succeeded?}
+    RBOK -- yes --> RBD[Open gate, job ROLLED_BACK] --> N
+    RBOK -- no --> BL[ROLLBACK_BLOCKED: keep gate closed,<br/>alert, retry with backoff] --> RB
+    ST -- COMMITTED or FINALIZING --> FW[Open gate, resume finalize] --> N
+    ST -- ROLLING_BACK or ROLLBACK_BLOCKED --> RB
+```
+
+The rule in one line: **before `COMMITTED`, go back; from `COMMITTED` on, go forward.**
+
+A crash loop is bounded: the journal counts attempts per state, and after 5 failed attempts the worker stops retrying, keeps the gate closed if the state is mid-swap, and alerts.
+
+### 6.4 Failure with automatic rollback
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant FS as Backups directory
+    participant DB as MySQL
+    participant UP as Upload directory
+    participant R as Redis
+    participant API
+    actor Admin
+
+    Note over W,API: Gate is closed, database and files already swapped
+    W->>FS: journal VERIFYING
+    W->>API: GET /health/deep
+    API-->>W: 500, product query failed
+    W->>FS: journal ROLLING_BACK with reason
+    W->>UP: move entries back from .prev-job to live
+    W->>DB: reverse atomic RENAME TABLE, prev to live
+    W->>R: flush cache keys
+    W->>API: GET /health/deep
+    API-->>W: ok
+    W->>FS: journal ROLLED_BACK
+    W->>FS: remove gate.json
+    W->>DB: drop stage and prev helper databases
+    W->>UP: remove .restore-job and .prev-job
+    W->>FS: delete journal, job failed with reason
+    W-)Admin: push notification, restore failed and was undone
+```
+
+---
+
+## 7. Maintenance gate
+
+The gate is how the API, not the worker, tells customers what is happening.
+
+### 7.1 When the API considers the gate closed
+
+The API treats the shop as in maintenance when **either** is true:
+
+- `control/gate.json` exists, **or**
+- `control/restore-journal.json` exists with a state from `GATE_CLOSING` up to (not including) `COMMITTED`, or a rollback state.
+
+So deleting `gate.json` by hand does not open the shop mid-swap; the journal still says closed, and the worker rewrites the gate file on its next heartbeat.
+
+The check is a cached `stat` (refreshed every 500 ms), not a database query.
+
+### 7.2 Behaviour while closed
+
+- Every request gets `503` with `Retry-After: 15` and body `{"detail": "...", "code": "maintenance"}`.
+- Exempt paths, which read only files: `/health`, `/api/v1/system/maintenance`, `/api/v1/admin/backups/jobs/current`.
+- The gate middleware sits *inside* the CORS middleware, so the 503 carries CORS headers and the browser can read it.
+- The API counts in-flight requests. When the count reaches zero it writes `api-ack.json` echoing the gate's nonce.
+
+The nonce matters: an acknowledgement proves the running API sees *this* gate in *this* directory. If the API's backups mount is missing or wrong, no acknowledgement arrives and the restore aborts before changing anything.
+
+### 7.3 Gate lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open
+    Open --> Closing: worker writes gate.json with nonce
+    Closing --> Closed: API in-flight count is zero, ack written
+    Closing --> Open: drain timeout, restore aborted
+    Closed --> Open: worker removes gate after COMMITTED or ROLLED_BACK
+    Closed --> Closed: gate.json deleted by hand, journal still says closed
+    Closed --> Blocked: rollback cannot complete
+    Blocked --> Closed: dependency back, recovery resumes
+    Open --> Open: orphan gate.json with no journal removed by worker
+```
+
+Stale gate protection, for a `gate.json` with no journal behind it (for example copied from another server):
+
+- The worker removes it on start and on every heartbeat.
+- If the worker is not running, the API ignores a gate whose journal is absent and whose worker heartbeat is older than 2 minutes, and logs an error.
+
+### 7.4 Other API changes
+
+- **Startup:** `docker-entrypoint.sh` waits while a journal is in a mid-swap state before running `alembic upgrade head`, so an API restart cannot migrate a database that is being swapped.
+- **Deploy during restore:** just before the swap, the worker re-checks that the live database's Alembic revision equals the stage's. If a deploy migrated the live database during prepare, the restore aborts with nothing changed.
+
+### 7.5 Customer experience
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Customer
+    participant FE as Frontend
+    participant API
+
+    Customer->>FE: adds product to cart
+    FE->>API: GET /api/v1/liste/current
+    API-->>FE: 503 with code maintenance and Retry-After
+    FE->>FE: show maintenance page, keep cart in local storage
+    loop every 5 seconds
+        FE->>API: GET /api/v1/system/maintenance
+        API-->>FE: maintenance true
+    end
+    FE->>API: GET /api/v1/system/maintenance
+    API-->>FE: maintenance false
+    FE->>FE: clear query cache, reload data
+    FE-->>Customer: shop is back, cart intact
+```
+
+Today a 5xx shows the generic "Something went wrong". The Axios interceptor in `src/services/api.ts` gains a branch for `503` + `code: "maintenance"` that sets a global store flag.
+
+---
+
+## 8. Interfaces
+
+### 8.1 API endpoints
+
+All under `/api/v1`, admin-only via the existing cookie auth, except where noted.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/admin/backups` | List backups (read from manifests) |
+| `POST` | `/admin/backups` | Start a manual backup `{label?}` → `202` |
+| `DELETE` | `/admin/backups` | Delete several `{ids: []}` |
+| `DELETE` | `/admin/backups/{id}` | Delete one |
+| `PATCH` | `/admin/backups/{id}` | Set `label` or `pinned` |
+| `POST` | `/admin/backups/{id}/verify` | Start a checksum or drill verification |
+| `POST` | `/admin/backups/{id}/restore` | Start a restore `{confirm, password, keep_admin_accounts}` |
+| `GET` | `/admin/backups/{id}/download` | Stream the archive (later phase) |
+| `POST` | `/admin/backups/import` | Upload an archive (later phase) |
+| `GET` / `PUT` | `/admin/backups/settings` | Schedule and retention |
+| `GET` | `/admin/backups/jobs/current` | Progress of the running job; gate-exempt |
+| `GET` | `/admin/backups/jobs` | Job history |
+| `POST` | `/admin/backups/jobs/{id}/cancel` | Cancel; allowed only before the gate closes |
+| `GET` | `/admin/backups/worker` | Worker heartbeat and preflight status |
+| `GET` | `/system/maintenance` | **Public.** `{maintenance, retry_after}`; gate-exempt |
+| `GET` | `/health/deep` | Internal; used by the worker |
+
+Conflicts return `409` (a job is already running, or the backup is in use). A backup that is the source of a running restore cannot be deleted.
+
+### 8.2 CLI
+
+```
+python -m app.backup.cli list
+python -m app.backup.cli create [--label TEXT]
+python -m app.backup.cli verify <id> [--drill]
+python -m app.backup.cli restore <id> [--api-down] [--no-keep-admins]
+python -m app.backup.cli status
+python -m app.backup.cli doctor        # inspect and resolve NEEDS_ATTENTION
+python -m app.backup.cli preflight
+```
+
+`--api-down` skips the drain acknowledgement and the HTTP health check (the engine runs the same checks directly). It is the path for "the API will not start".
+
+### 8.3 Admin UI
+
+Under `/admin/advanced/backups`:
+
+- **List:** date, type, label, size, verification badge, pin; multi-select delete.
+- **Create:** button with optional label; live progress.
+- **Schedule:** times, days, retention, verify-after-backup.
+- **Restore:** dialog showing backup date, app version, how many orders were created since that backup, the keep-admin-accounts option, typed confirmation and password.
+- **Progress:** phase stepper (Prepare → Gate → Swap → Verify → Finalize) polling `jobs/current`.
+- **Worker offline banner** when the heartbeat is stale.
+
+---
+
+## 9. Deployment
+
+### 9.1 Database privileges
+
+The app's DB user needs full rights on three fixed helper databases (only one job runs at a time):
+
+```sql
+GRANT ALL PRIVILEGES ON `<DB_NAME>_bkstage`.*  TO '<DB_USER>'@'%';
+GRANT ALL PRIVILEGES ON `<DB_NAME>_bkprev`.*   TO '<DB_USER>'@'%';
+GRANT ALL PRIVILEGES ON `<DB_NAME>_bkverify`.* TO '<DB_USER>'@'%';
+```
+
+New Docker installs get this from an init script. Existing installs run it once. `preflight` reports the exact missing statement.
+
+### 9.2 Tools
+
+The image currently installs Debian's `default-mysql-client`, which is the MariaDB client. Its dump output and authentication plugins differ from MySQL's. The image should install the MySQL 8.4 client, and `preflight` checks `mysqldump --version`.
+
+### 9.3 Docker
+
+```yaml
+  backup-worker:
+    image: <same image as api>
+    entrypoint: ["python", "-m", "app.backup.worker"]
+    restart: unless-stopped
+    environment: [same DB_*, REDIS_*, UPLOAD_FOLDER as api, BACKUP_DIR=/app/backups]
+    volumes:
+      - ./uploads:/app/uploads
+      - ./backups:/app/backups
+    depends_on: { db: { condition: service_healthy } }
+    networks: [backend]
+```
+
+The `api` service gains `./backups:/app/backups` and `BACKUP_DIR`.
+
+### 9.4 Without Docker
+
+A second systemd unit running `python -m app.backup.worker` with the same environment file as the API. `BACKUP_DIR` and `UPLOAD_FOLDER` are ordinary directories.
+
+### 9.5 Preflight
+
+Run on worker start, before every job, and by `cli preflight`:
+
+- `mysqldump` and `mysql` present, MySQL client, compatible version
+- privileges on the three helper databases
+- no triggers or views in the live schema
+- `BACKUP_DIR`: writable, supports `flock`, atomic rename and `fsync` (self-test)
+- upload root writable; a test rename inside it succeeds
+- free disk space: backups need ~1.2× (dump + uploads); restores need ~1× uploads on the upload filesystem and ~2× database size in MySQL's data directory
+
+---
+
+## 10. Security
+
+- Archives contain password hashes and customer personal data. `BACKUP_DIR` is mode `0700`, owned by the app user, and never served statically.
+- Restore and download require password re-entry in addition to the session.
+- Backup IDs are validated against a strict pattern before touching the filesystem.
+- Archive extraction rejects absolute paths, `..`, symlinks, hard links and device nodes, and enforces a size ceiling.
+- Start-job endpoints are rate limited with the existing `slowapi` limiter.
+- Every job records who started it, from which IP, and when.
+
+---
+
+## 11. Observability and alerts
+
+- **Prometheus** (existing `/metrics`): `backup_last_success_timestamp`, `backup_last_duration_seconds`, `backup_last_size_bytes`, `backup_worker_heartbeat_timestamp`, `restore_state`, `maintenance_gate_closed`.
+- **Web push to admins** (existing push infrastructure) on: backup failed, verification failed, restore finished, restore rolled back, rollback blocked, worker needs attention.
+- At restore start the worker copies the admin push endpoints into the journal, so it can still alert when the database is unreachable.
+- Structured logs with the job ID on every line.
+
+---
+
+## 12. Known limits
+
+- **Backups on the same disk** do not survive a disk failure. Download and an off-site sync target are in the plan's later phases and should not be skipped in production.
+- **Data created after the chosen backup** (orders, push subscriptions) is not in the restored state. It is preserved in the pre-restore backup, and the restore dialog says how many orders are affected.
+- **Rollback cannot outrun a dead dependency.** If MySQL or the upload filesystem is unavailable mid-swap, the shop stays in maintenance until it returns.
+- **A human deleting `_prev` data mid-swap** removes the only copy of the previous state. The engine detects this and parks in `NEEDS_ATTENTION`; it cannot recreate the data.
+- **Secrets are not in the backup.** Restoring onto a new server with different VAPID keys invalidates existing push subscriptions.

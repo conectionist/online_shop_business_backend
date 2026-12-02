@@ -9,6 +9,7 @@
 | `README.md` | This file: how v1, v2 and v3 compare, and what v4 changes and why |
 | `BACKUP_RESTORE_ARCHITECTURE.md` | The architecture. v3's text with the amendments below applied |
 | `BACKUP_RESTORE_PHASED_PLAN.md` | The implementation plan and disaster tests. v3's text with the amendments applied |
+| `SETUP_GUIDE.md` | What an administrator has to do to get backups and restores working, Docker or not |
 
 The two documents are complete on their own; nobody implementing v4 needs to read v3. To see exactly what changed, run `git diff --no-index docs/todo/backup/v3 docs/todo/backup/v4`. Changed passages carry a tag such as **[A3]** that points to section 4 of this file.
 
@@ -125,14 +126,14 @@ v1 is two documents that disagree: a synchronous plan, and an async worker plan 
 |---|---|---|---|
 | **A1** | The staged database is verified against the live schema, not against the ORM models | `ListProduct` maps to `liste_au_produse`, which does not exist after all migrations; `secondary_images` exists with no model. v3's rule would fail every restore | Arch. §6.5; plan phase 5, P17 |
 | **A2** | Alembic runs with `DB_NAME` set to the stage database, behind a guard in `env.py` that refuses any other database | `env.py` overwrites the configured URL from the environment. Checked: with the configuration naming the stage, Alembic opened the live database | Arch. §6.5, §7.4; plan phases 0 and 5, P16 |
-| **A3** | A data epoch in every cache key replaces "flush Redis or roll back" | Cached responses have no expiry and Redis persists them, so entries from before a restore survive a missed flush indefinitely. The epoch makes them unreachable without contacting Redis, and restore no longer depends on Redis being up | Arch. §6.6; plan phase 7, S12, S18 |
+| **A3** | Clear every `cache:` key after the swap; refuse to start a restore while Redis is down; skip the step on installs that run without Redis; run Redis without persistence | Cached responses have no expiry and the shipped Redis writes them to disk, so a missed clear would leave pre-restore responses being served indefinitely. Checking first makes a missed clear unlikely, and a failed clear rolls back | Arch. §6.6; plan phases 0 and 7, S12, S18 |
 | **A4** | Carry-over covers accounts *and* devices: `admins`, `refresh_tokens`, `web_push_subscription`, `notification_log`, `subscription_topics` | Restoring old push subscriptions drops devices subscribed since the backup and brings back ones removed since. Admin subscriptions are tied to accounts by `user_id` with no foreign key, so a stale row can send order notifications to the wrong device | Arch. §6.7; plan phase 7, H3 |
 | **A5** | A backup that would leave no admin account is refused during prepare (from v2) | v2's guard, moved to where it costs nothing and adapted to the real `admins` table | Arch. §6.5; plan phase 5, P15 |
 | **A6** | The progress endpoint accepts a valid access-token signature when the database is unreachable and the gate is closed (from v2) | Normal cookie auth reads two tables. In `ROLLBACK_BLOCKED` MySQL may be down, and that is when the admin most needs the status | Arch. §7.2; plan phase 6, R8 |
-| **A7** | Helper database names are configurable; setup is an explicit one-time root step; no in-place fallback | Compose creates one database and mounts no init directory. A side copy inside the live database is impossible because foreign key names are explicit and unique per database (checked: error 1826) | Arch. §2.1, §9.1; plan phase 0 |
+| **A7** | The worker gets its own MySQL user with database-level grants on the live and helper databases only; `cli setup-db` does the one-time step; every action goes to an audit log; no in-place fallback | The API's user can only reach the live database, so creating a helper database needs an administrator once. A separate user keeps the internet-facing API's rights unchanged. A side copy inside the live database is impossible because foreign key names are explicit and unique per database (checked: error 1826) | Arch. §2.1, §9.1; plan phases 0 and 1, P9, P18 |
 | **A8** | The client swap is spelled out, and the manifest records the dump tool | The MySQL 8.4 client is not in Debian's stable repositories, and the entrypoint's seeding line uses a MariaDB-only option whose failure `\|\| true` would hide | Arch. §4.1, §9.2; plan phase 0 |
 | **A9** | Uploads are backed up by exclusion (everything but `staging/` and dot-entries); `delete_file()` joins the 19 `rmtree` sites behind one helper, enforced by a test; the static mount follows `UPLOAD_FOLDER` | A fixed list silently skips any upload folder added later. The static mount is hard-coded to `/app/uploads` and serves the whole directory | Arch. §1, §2.2, §5, §7.4; plan phases 0 and 1 |
-| **A10** | Off-site copy moves into phase 4, streamed through a command set only in the environment, encrypted to an `age` public key (from v1) | A backup on the same disk is lost with the disk. A command settable from the admin panel would be remote code execution | Arch. §5.4, §10; plan phase 4, B21, B22 |
+| **A10** | Copies off the server stay the administrator's job, with three levels of help in phase 4: a plain directory, a download, an optional hook set only in the environment. Optional `age` encryption for what leaves (from v1) | A backup on the same disk is lost with the disk. A command settable from the admin panel would be remote code execution | Arch. §5.4, §10; plan phase 4, B21, B22 |
 | **A11** | Preflight refuses a restore when more than one API process is alive | The in-flight count behind the drain acknowledgement is per process. v3 assumed a single process; this checks it | Arch. §7.2; plan phase 6, G11 |
 | **A12** | The disaster suite runs in two tiers, and the swap results are updated | Nothing is dropped. The gate tier names the scenarios that must pass before restore is first enabled; the rest run nightly | Arch. §2.1; plan phases 0 and 10 |
 | **A13** | The worker joins a second Docker network with a route out | `backend` is `internal: true`. A container on it alone cannot send web push alerts or off-site copies | Arch. §9.3; plan phase 0 |
@@ -182,7 +183,20 @@ Not checked:
 
 ## 6. What v4 still costs
 
-- The build is as large as v3's. The amendments add a little work to phases 0, 4, 5, 6 and 7 and take the off-site hook out of phase 8.
-- Three extra databases and a one-time root step on every install.
+- The build is as large as v3's. The amendments add a little work to phases 0, 1, 4, 5, 6 and 7 and move the download out of phase 8.
+- A one-time step with a MySQL administrator account on every install (`cli setup-db`).
+- No restore while Redis is down, on installs that use Redis.
 - Disk: each backup holds a full copy of the uploads, and a restore needs room for a second copy of the database and of the uploads while it runs.
 - A restore is only as good as the newest backup. Orders placed after it are not in the restored shop; they are kept in the pre-restore backup, and the dialog says how many there are.
+
+---
+
+## 7. Revisions
+
+**2026-12-02, second revision**, after review by the owner:
+
+- **A3, cache.** The data epoch is dropped. The restore clears every `cache:` key after the swap, refuses to start while Redis is down, and skips the step on installs without Redis. Redis is to run without persistence, since it holds only rebuildable cache.
+- **A7, database access.** Hosts without a MySQL administrator account are not a target. The worker gets its own MySQL user with the narrowest grants that work, set up once with `cli setup-db`. Every action is written to an audit log.
+- **A10, copies off the server.** Keeping copies elsewhere is the administrator's job. The service offers a plain directory, a download and an optional hook. Encryption stays, as an option.
+- **New:** `SETUP_GUIDE.md`.
+- **Carry-over of push subscriptions (A4)** was confirmed as proposed.

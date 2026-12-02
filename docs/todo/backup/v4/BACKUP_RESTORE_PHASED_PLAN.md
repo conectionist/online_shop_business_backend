@@ -47,13 +47,14 @@ Prove the two assumptions the whole design rests on, and fix the environment.
 - [ ] Assert the migrated schema has no triggers and no views; add this as a permanent test so a future migration cannot silently break restore.
 - [ ] Replace `default-mysql-client` (MariaDB) with the MySQL 8.4 client in `Dockerfile`. (`Dockerfile.test` installs no database client and needs none.) Confirm the MySQL APT repository carries 8.4 client packages for the base image's Debian release, or pin the base image to one it does. Confirm a dump from it loads into 8.4. **[A8]**
 - [ ] Fix the test-data seeding line in `docker-entrypoint.sh`: it passes `--ssl-verify-server-cert=OFF`, which the MySQL client rejects, and its `|| true` would hide the failure. **[A8]**
-- [ ] Make the three helper-database names configurable (`BACKUP_STAGE_DB`, `BACKUP_PREV_DB`, `BACKUP_VERIFY_DB`). Add a script for `/docker-entrypoint-initdb.d` that creates and grants them on new installs (the compose file mounts no init directory today), and write the one-time root command for existing installs (architecture §9.1). **[A7]**
+- [ ] Database access (architecture §9.1): helper-database names configurable (`BACKUP_STAGE_DB`, `BACKUP_PREV_DB`, `BACKUP_VERIFY_DB`); the worker connects as `BACKUP_DB_USER`; `cli setup-db` with `--print-sql`, its self-test and its check for grants beyond the expected ones. CI test: the narrow grant list of §9.1 is enough for dump, load, migrate, swap, reverse swap and drop on 8.4. **[A7]**
+- [ ] Compose file: run Redis with `--save "" --appendonly no`, since it holds only rebuildable cache (architecture §6.6). **[A3]**
 - [ ] Add the `ALEMBIC_EXPECT_DB` guard to `migrations/env.py` and `migrations/env.py.template`. Test: with the guard naming the stage database and `DB_NAME` naming live, Alembic exits before touching anything (architecture §6.5). **[A2]**
 - [ ] Point the uploads static mount at the configured upload directory instead of the hard-coded `/app/uploads` (architecture §7.4). **[A9]**
-- [ ] Add `BACKUP_DIR`, `BACKUP_RESTORE_ENABLED`, `BACKUP_OFFSITE_COMMAND`, `BACKUP_EXPORT_RECIPIENT` to `app/core/config.py`, `.env.example`, compose files. Add the `egress` network for the worker (architecture §9.3). **[A13]**
-- [ ] Move `docs/todo/backup/v1`–`v3` to `docs/archive/` and this folder's documents to `docs/`.
+- [ ] Add `BACKUP_DIR`, `BACKUP_RESTORE_ENABLED`, `BACKUP_DB_USER`, `BACKUP_DB_PASSWORD`, `BACKUP_NO_REDIS`, `BACKUP_OFFSITE_COMMAND`, `BACKUP_ENCRYPT_RECIPIENT` to `app/core/config.py`, `.env.example`, compose files. Add the `egress` network for the worker (architecture §9.3). **[A13]**
+- [ ] Move `docs/todo/backup/v1`–`v3` to `docs/archive/` and this folder's documents to `docs/`. Keep `SETUP_GUIDE.md` in step with every later phase.
 
-**Exit:** CI is green on the swap tests against 8.4; the image ships the MySQL client; the Alembic guard test passes.
+**Exit:** CI is green on the swap tests against 8.4, run as a user with only the §9.1 grants; the image ships the MySQL client; the Alembic guard test passes.
 
 ---
 
@@ -77,6 +78,7 @@ Prove the two assumptions the whole design rests on, and fix the environment.
 
 - [ ] Implement the backup flow from architecture §5: partial directory, dump, tar, manifest last, atomic publish. The tar holds every top-level upload entry except `staging/` and dot-entries, and the manifest lists them along with the dump tool. **[A8] [A9]**
 - [ ] Startup cleanup: remove `tmp/*.partial`.
+- [ ] `app/backup/audit.py`: append-only `control/audit.log`, one JSON line per action, rotated by size, never touched by retention (architecture §9.1). Every later phase writes to it. **[A7]**
 - [ ] Introduce `app/core/upload_fs.py::remove_upload_dir()` and route every upload delete through it: the 19 `shutil.rmtree` call sites (products, categories, product images) and `delete_file()` in `app/core/file_upload.py`. While `control/backup-active.json` exists it moves the target to `uploads/.trash/` instead of deleting. Add a test that fails when code under `app/` deletes upload paths any other way. **[A9]**
 - [ ] Exclude dot-directories from the uploads static mount.
 - [ ] Unit tests for every module; integration test that creates a backup from seeded data and checks the manifest, checksums and that the dump loads into an empty database.
@@ -116,7 +118,7 @@ Prove the two assumptions the whole design rests on, and fix the environment.
 
 ---
 
-## Phase 4 — Schedule, retention, checksum verification and off-site copy (M)
+## Phase 4 — Schedule, retention, checksum verification and copies off the server (M)
 
 **Tasks (BE)**
 
@@ -126,16 +128,19 @@ Prove the two assumptions the whole design rests on, and fix the environment.
 - [ ] Automatic checksum verification after each backup.
 - [ ] Prometheus metrics (architecture §11).
 - [ ] Web push to admins on backup failure (reuse `send_to_all_admins`).
-- [ ] Off-site copy (architecture §5.4), moved here from the later phases: `app/backup/offsite.py` streams a tar of the backup into `BACKUP_OFFSITE_COMMAND`, through `age` when `BACKUP_EXPORT_RECIPIENT` is set; result and stream checksum go into the manifest; job type `offsite`; `POST /admin/backups/{id}/offsite`; CLI `offsite <id>` and `import <file>`; metric and alert for a failed or overdue copy. The command is read from the environment only. **[A10]**
+- [ ] Copies off the server (architecture §5.4), moved here from phase 8. **[A10]**
+  - `app/backup/export.py`: one tar per backup, through `age` when `BACKUP_ENCRYPT_RECIPIENT` is set; `GET /admin/backups/{id}/download` (streamed, password re-check) and `cli export <id>`.
+  - `app/backup/offsite.py`: run `BACKUP_OFFSITE_COMMAND` with `{file}` and `{name}` after each verified scheduled backup and on demand; timeout; result and checksum in the manifest; job type `offsite`; `POST /admin/backups/{id}/offsite`; `cli offsite <id>`; metric and alert for a failed or overdue run. The command is read from the environment only.
+  - `cli import <file> [--identity KEYFILE]`.
 - [ ] Tests with a fake clock: DST change, clock jump backwards, missed run, overlapping manual and scheduled runs.
-- [ ] Tests for off-site: failing command leaves the backup valid and alerts; an API request cannot change the command; a copy fetched back and decrypted passes `cli verify`.
+- [ ] Tests: failing hook leaves the backup valid and alerts; an API request cannot change the command; with and without encryption, a downloaded file and a hook copy fetched back pass `cli import` and `cli verify`; the identity file is not written anywhere.
 
 **Tasks (FE)**
 
 - [ ] Schedule and retention form on the backups page; next-run display.
-- [ ] Off-site status per backup, "send now", and the standing warning when no command is configured.
+- [ ] Download action per backup. When a hook is configured: its status per backup and "send now". The dismissible notice of architecture §5.4.
 
-**Exit:** scheduled backups run unattended for a week on staging with retention applied and no manual intervention, and each one arrives off-site and verifies after being fetched back on another machine.
+**Exit:** scheduled backups run unattended for a week on staging with retention applied and no manual intervention. A downloaded backup and, with a hook configured, a copy fetched back from its target both verify on another machine.
 
 ---
 
@@ -202,8 +207,7 @@ The critical phase. Feature-flagged off in production.
   - build the forward and reverse `RENAME TABLE` statements from `information_schema`; run with a short `lock_wait_timeout`
   - "did the DB swap happen" = `_bkprev` has tables
   - per-entry directory moves, idempotent in both directions
-  - data epoch: write a new token after the file swap and after a rollback; the deep health check confirms the API uses it; old-epoch keys are deleted in finalize, best effort (architecture §6.6). **[A3]**
-- [ ] `app/core/cache.py`: the response and image-version key prefixes include the data epoch, read on the gate's refresh tick. **[A3]**
+  - cache: preflight checks Redis answers unless `BACKUP_NO_REDIS=true`; after the file swap, delete every `cache:` key with `SCAN` and `DEL`; failure rolls back; rollback has no cache step (architecture §6.6). **[A3]**
 - [ ] `app/backup/restore.py`: the full sequence of architecture §6.1, including:
   - drain wait with timeout → `ABORTED`
   - re-check live Alembic head equals stage head → `ABORTED` on mismatch
@@ -232,9 +236,8 @@ The critical phase. Feature-flagged off in production.
 **Tasks (BE)**
 
 - [ ] Push notifications for all restore outcomes, including `ROLLBACK_BLOCKED` using endpoints cached in the journal.
-- [ ] `GET /admin/backups/{id}/download` (streamed, password re-check).
 - [ ] `POST /admin/backups/import` (streamed upload, size limit, validated like any backup, typed `imported`).
-- [ ] Operator runbook `docs/BACKUP_RESTORE_RUNBOOK.md`: every alert, what it means, what to do; `doctor` walkthrough; restoring onto a fresh server from an off-site copy, including where the export private key comes from.
+- [ ] Operator runbook `docs/BACKUP_RESTORE_RUNBOOK.md`: every alert, what it means, what to do; `doctor` walkthrough; restoring onto a fresh server from a copy kept elsewhere, including where the encryption private key comes from.
 
 **Exit:** the full feature is usable end to end on staging; the runbook covers every non-success state.
 
@@ -304,7 +307,7 @@ Every scenario is an automated test unless marked *(manual)*. "Pre-state" means 
 | B19 | Server was off at the scheduled time | Stop everything across the schedule time | One catch-up run on start, not zero and not two |
 | B20 | Clock changes | DST transitions and a clock set back one hour | No duplicate and no skipped run |
 | B21 | Off-site command fails or hangs **[A10]** | Command that exits non-zero; command that never returns | Local backup stays valid and listed; retention still runs; one alert; metric shows the age of the last good copy; a hung command is killed after its timeout |
-| B22 | Off-site copy cannot be tampered with from the panel **[A10]** | Admin-authenticated requests that try to set a command or recipient | No endpoint accepts either; `settings.json` edits to that effect are ignored |
+| B22 | Off-site copy cannot be tampered with from the panel **[A10]** | Admin-authenticated requests that try to set a command or an encryption key | No endpoint accepts either; `settings.json` edits to that effect are ignored |
 
 ### 10.2 During restore — prepare phase (shop live)
 
@@ -318,7 +321,8 @@ Every scenario is an automated test unless marked *(manual)*. "Pre-state" means 
 | P6 | Disk full while extracting uploads | Small upload filesystem | `FAILED_CLEAN`; `.restore-*` removed |
 | P7 | Power outage during prepare | `kill` at each `stage.*` fault point + power cut | On restart: scratch discarded, job failed, gate never closed, pre-state |
 | P8 | MySQL restarts during the scratch load | Restart `db` | `FAILED_CLEAN` |
-| P9 | Missing privileges on the helper databases | Revoke the grants | Preflight fails and prints the exact `GRANT` to run |
+| P9 | Missing privileges on the helper databases | Revoke the grants | Preflight fails, names what is missing and prints the `cli setup-db` command; backups keep running |
+| P18 | Worker user has more than it needs **[A7]** | Grant it a global privilege | Preflight warns and names the extra privilege |
 | P10 | Malicious imported archive | Tar with `../`, absolute paths, symlinks, a device node, a 100 GB sparse file | Rejected; nothing written outside the scratch directory |
 | P11 | Leftovers from an earlier crash | Pre-create a scratch database and `.restore-old` | Cleaned before use; restore proceeds |
 | P12 | Admin cancels during prepare | Cancel request | `FAILED_CLEAN`; scratch removed |
@@ -354,7 +358,7 @@ One parametrised test runs the full restore once per fault point with `kill`, th
 | S2 | After journal `SWAPPING_DB`, before the rename executes | Pre-state |
 | S3 | Immediately after the database rename | Rolled back to pre-state |
 | S4 | After the first of the upload directory renames | Rolled back to pre-state |
-| S5 | After all upload renames, before the epoch switch | Rolled back to pre-state |
+| S5 | After all upload renames, before the cache is cleared | Rolled back to pre-state |
 | S6 | During verification | Rolled back to pre-state |
 | S7 | After journal `COMMITTED`, before the gate opens | Rolled *forward*: backup-state; gate opens; finalize runs |
 | S8 | During finalize | Backup-state; finalize resumes; pre-restore backup appears |
@@ -366,7 +370,7 @@ Further swap scenarios:
 | S9 | MySQL killed during the rename | `kill -9 mysqld` at `swap.db.during` | After MySQL recovers the rename is all-or-nothing; worker inspects and rolls back; pre-state |
 | S10 | Rename blocked by another session | Open transaction from a separate client | Fails on `lock_wait_timeout`; nothing swapped; pre-state |
 | S11 | Upload rename fails | Make `products/` immutable (`chattr +i`) or simulate `EXDEV` | Rolled back; pre-state |
-| S12 | Redis down during the swap **[A3]** | Stop `redis` before the gate closes, start it after the restore | Restore completes to backup-state; once Redis is back no response from before the restore is served; finalize later removes the old epoch's keys |
+| S12 | Redis down **[A3]** | (a) Stop `redis` before the restore starts. (b) Stop it after the gate closes, before the cache step | (a) Refused in preflight; pre-state. (b) Rolled back; pre-state; once Redis is back, every cached route returns pre-state data |
 | S13 | Deep health check fails on restored data | Backup containing a row the API cannot serialise, or injected failure | `ROLLED_BACK`; admin told why |
 | S14 | API crashes during verification | Kill `api` at `VERIFYING` | Verification fails → `ROLLED_BACK` |
 | S15 | Deploy with a new migration during prepare | Run a migration on live between `READY` and the gate | Head mismatch → `ABORTED`; pre-state |
@@ -429,9 +433,9 @@ Further swap scenarios:
 
 **Rollout**
 
-- [ ] Ship with backups and the off-site copy on, and `BACKUP_RESTORE_ENABLED=false`. Until restore is enabled, recovery stays manual: `mysql_restore_script.sh` for the database (it takes the unpacked `database.sql`) and a copy of the uploads from the archive.
+- [ ] Ship with backups on, copies leaving the server by whichever level of architecture §5.4 the owner picked, and `BACKUP_RESTORE_ENABLED=false`. Until restore is enabled, recovery stays manual: `mysql_restore_script.sh` for the database (it takes the unpacked `database.sql`) and a copy of the uploads from the archive.
 - [ ] Run production backups and drills for two weeks.
-- [ ] Fetch one production off-site copy onto a clean machine, decrypt it and run `cli verify --drill` on it.
+- [ ] Fetch one production copy from wherever copies are kept onto a clean machine, import it (decrypting if encrypted) and run `cli verify --drill` on it.
 - [ ] Enable restore.
 - [ ] Retire `mysql_backup_script.sh` and `mysql_restore_script.sh`.
 - [ ] Add a quarterly reminder to repeat the game day.
@@ -458,11 +462,11 @@ Decided in v4 (they were open in v3):
 
 1. **Carry-over tables.** The account and device group of architecture §6.7, push subscriptions included. **[A4]**
 2. **Backups while gated for manual maintenance.** Allowed; the gate and backups are independent.
-3. **Encryption.** Copies that leave the server are encrypted to an `age` public key when one is configured. Local archives are not encrypted. **[A10]**
+3. **Copies off the server.** The administrator's job, with three levels of help: a plain directory, a download, and an optional hook. Optional `age` encryption for whatever leaves through the service. Local archives are not encrypted. **[A10]**
 4. **Multiple API instances.** Still not supported. It is now detected in preflight instead of assumed (G11). Supporting it means one acknowledgement per instance. **[A11]**
+5. **Database access.** Admins grant the worker's own MySQL user database-level rights once, with `cli setup-db`; every action is audited. Hosts without a MySQL administrator account are not a target. **[A7]**
+6. **Cache.** Clear all `cache:` keys after the swap; refuse to start a restore while Redis is down; Redis runs without persistence. **[A3]**
 
-Still open, and the owner's to make:
+Still open:
 
-1. **Where off-site copies go**, and with which command (an rclone remote, another server over SSH, object storage).
-2. **Whether hosts without extra databases matter.** v4 gives them backups but no restore from the panel (architecture §9.1). If such installs need restore, that is a separate design, not a flag.
-3. **Disk use of upload archives.** Every backup holds a full copy of the uploads, so retention of `keep_last + keep_weekly` backups costs that many times the upload size. Sharing unchanged files between backups would cut this, at the price of backups that are no longer self-contained. Not planned; revisit if disk becomes the constraint.
+1. **Disk use of upload archives.** Every backup holds a full copy of the uploads, so retention of `keep_last + keep_weekly` backups costs that many times the upload size. Sharing unchanged files between backups would cut this, at the price of backups that are no longer self-contained. Not planned; revisit if disk becomes the constraint.

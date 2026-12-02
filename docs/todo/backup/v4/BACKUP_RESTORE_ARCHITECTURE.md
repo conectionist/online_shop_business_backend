@@ -36,7 +36,7 @@ Priorities, in order:
 - Docker images, volumes and compose files.
 - Secrets and environment (`.env`, JWT secret, VAPID keys).
 - Files on the frontend host (logo, payment icons, legal pages).
-- `uploads/staging/` (transient upload staging) and Redis (cache only; entries from before a restore are made unreachable, section 6.6).
+- `uploads/staging/` (transient upload staging) and Redis (cache only; cleared after a restore, section 6.6).
 
 ---
 
@@ -97,7 +97,7 @@ What is still unverified is MySQL 8.4 itself. Phase 0 of the plan repeats these 
 Restrictions that the engine checks before every restore:
 
 - No triggers or views in the schema (a cross-database rename refuses tables with triggers).
-- The DB user has privileges on the three helper databases (section 9.1).
+- The worker's MySQL user has privileges on the three helper databases (section 9.1).
 
 The helper databases have to be separate databases on the same MySQL server. Keeping the side copy inside the live database is not an option: the schema's foreign keys have explicit names, which MySQL requires to be unique per database, so the dump cannot be loaded next to the live tables (checked: error 1826). **[A7]**
 
@@ -183,7 +183,7 @@ flowchart LR
 
 - The database is the thing being replaced. Job progress stored in it would vanish mid-restore.
 - A backup list stored in the database would roll back with a restore: restoring an old backup would make newer backups disappear.
-- Redis is optional in this codebase (the API degrades without it), so it cannot be a hard dependency.
+- Redis holds only cache entries that are deleted and rebuilt freely, so it is no place for state that has to survive.
 
 ---
 
@@ -211,8 +211,8 @@ backups/
 │   ├── gate.json                         ← maintenance gate
 │   ├── api-ack.json                      ← API's drain acknowledgement
 │   ├── api-instances/<instance>.json     ← one heartbeat file per API process [A11]
-│   ├── data-epoch                        ← token mixed into every cache key [A3]
-│   └── restore-journal.json              ← write-ahead journal of a restore
+│   ├── restore-journal.json              ← write-ahead journal of a restore
+│   └── audit.log                         ← append-only record of every action [A7]
 └── settings.json                         ← schedule and retention
 ```
 
@@ -238,14 +238,14 @@ Rules for every file in this tree:
   "database": { "file": "database.sql.gz", "sha256": "…", "bytes": 1834221, "tables": 24 },
   "uploads":  { "file": "uploads.tar", "sha256": "…", "bytes": 734003200, "files": 4120, "entries": ["categories", "products"] },
   "verification": { "level": "drill", "at": "2026-11-15T18:34:10Z", "ok": true },
-  "offsite": { "at": "2026-11-15T18:36:02Z", "ok": true, "name": "20261115T183000Z-manual-a1b2.tar.age", "sha256": "…", "encrypted": true },
+  "offsite": { "at": "2026-11-15T18:36:02Z", "ok": true, "file": "20261115T183000Z-manual-a1b2.tar.age", "sha256": "…", "encrypted": true },
   "pinned": false
 }
 ```
 
 `type` is one of `manual`, `scheduled`, `pre-restore`, `imported`.
 
-`dump_tool` records which client wrote the dump, `uploads.entries` which top-level upload entries the archive holds, and `offsite` the result of the latest off-site copy (section 5.4). **[A8] [A9] [A10]**
+`dump_tool` records which client wrote the dump, `uploads.entries` which top-level upload entries the archive holds, and `offsite` the result of the latest run of the off-site hook, when one is configured (section 5.4). **[A8] [A9] [A10]**
 
 ---
 
@@ -347,7 +347,7 @@ flowchart TD
     OK -- yes --> V[Verify per settings]
     V --> VOK{Verification passed?}
     VOK -- no --> MD[Mark damaged, alert admins] --> T
-    VOK -- yes --> OS[Send off-site copy if configured,<br/>alert admins if it fails]
+    VOK -- yes --> OS[Run off-site hook if configured,<br/>alert admins if it fails]
     OS --> RET[Apply retention]
     RET --> G{Would deletion remove<br/>the newest verified backup,<br/>a pinned backup, or a young<br/>pre-restore backup?}
     G -- yes --> SK[Skip that backup]
@@ -359,16 +359,38 @@ flowchart TD
 - A run missed because the server was off is caught up once on start, if it is less than 24 h late.
 - Retention runs only after a *successful, verified* backup. A failing backup never causes older good backups to be deleted.
 
-### 5.4 Off-site copy
+### 5.4 Getting copies off the server
 
-**[A10]** A backup kept only next to the database it protects is lost together with it. After a backup is published and verified, the worker can hand it to a command that ships it elsewhere.
+**[A10]** A backup kept only next to the database it protects is lost together with it. Keeping copies elsewhere (the 3-2-1 rule) stays the administrator's job; the service makes it easy without taking it over. There are three levels, and each is optional beyond the first.
 
-- **Configuration is environment only:** `BACKUP_OFFSITE_COMMAND` (for example an `rclone rcat` or `ssh` invocation) and `BACKUP_EXPORT_RECIPIENT` (an [age](https://github.com/FiloSottile/age) public key). Neither can be set through the API or `settings.json`: a command editable from the admin panel would let anyone holding an admin session run programs on the server. `settings.json` only says whether to run it after scheduled backups and when to alert.
-- **Mechanics:** the worker streams a tar of the backup directory into the command's standard input. `{name}` in the command is replaced by the object name. Exit code 0 means delivered. The command runs under a timeout and is killed when it exceeds it. Nothing extra is written to the local disk.
-- **Encryption:** when a recipient is set, the stream passes through `age -r <recipient>` first. The server only ever holds the public key. The private key stays with the owner and is needed only to read an off-site copy, typically when rebuilding on a new server. Local archives are not encrypted: they sit on the same disk as the unencrypted database, so encrypting them would add a way for restores to fail without protecting anything. The asymmetric scheme comes from v1's worker plan, applied where data leaves the server.
-- **Record:** time, result, object name and the SHA-256 of the bytes sent go into the manifest, so a copy fetched back later can be checked before it is imported.
-- **Failure:** the local backup stays valid and retention still runs. Admins are alerted, and alerted again when the newest successful off-site copy is older than `alert_if_older_than_hours`.
-- **Not configured:** backups work; the panel and `preflight` show a standing warning that no copy leaves the server.
+| Level | What the service does | Who it suits |
+|---|---|---|
+| 1. Plain directory (always) | Each backup is a directory of ordinary files under `BACKUP_DIR/archives/`. Any sync or backup tool can copy it | Admins who already back up the host with rsync, rclone, restic, Syncthing or a NAS |
+| 2. Download (always) | The panel and the CLI hand out one file per backup | Admins who want a copy on their own machine |
+| 3. Hook (optional) | After each verified scheduled backup, the worker runs a command the admin configured and records whether it worked | Admins who want "sent" or "failed" in the panel and an alert when it fails |
+
+The setup guide has a ready recipe for level 1.
+
+**Download.** `GET /admin/backups/{id}/download` and `cli export <id>` produce one tar of the backup directory, after password re-entry. Downloads are recorded in the audit log.
+
+**Hook.**
+
+- `BACKUP_OFFSITE_COMMAND` holds the command, for example `rclone copyto {file} remote:shop-backups/{name}`. `{file}` is the path of the single file to send and `{name}` its file name. The file is written to `tmp/`, handed to the command and removed afterwards.
+- It is set in the environment only. A command editable from the admin panel would let anyone holding an admin session run programs on the server. `settings.json` only says whether to run it after scheduled backups and when to alert.
+- Exit code 0 means delivered. The command runs under a timeout and is killed when it exceeds it.
+- Time, result, file name and the SHA-256 of the file go into the manifest, so a copy fetched back later can be checked before it is imported.
+- On failure the local backup stays valid and retention still runs. Admins are alerted, and alerted again when the newest successful run is older than `alert_if_older_than_hours`.
+- An admin can run it for any backup from the panel or with `cli offsite <id>`.
+
+**Encryption (optional).** `BACKUP_ENCRYPT_RECIPIENT` holds an [age](https://github.com/FiloSottile/age) public key. When it is set, every file that leaves through levels 2 and 3 is encrypted to it (`<id>.tar.age`):
+
+- The server only ever holds the public key. The private key stays with the owner and is needed only to read a copy, typically when rebuilding on a new server. `cli import <file> --identity <keyfile>` decrypts with a key file the admin supplies at that moment; it is never stored.
+- When it is not set, files leave unencrypted, and admins who want encryption use their tool's own (rclone crypt, restic, an encrypted disk).
+- Local archives are never encrypted. They sit on the same disk as the unencrypted database, so encrypting them would add a way for restores to fail without protecting anything.
+
+The asymmetric scheme is v1's idea, applied where data leaves the server.
+
+**When nothing is set up.** Backups work as normal. The panel shows a dismissible notice that copies stay on this server until something copies them elsewhere.
 
 ---
 
@@ -413,11 +435,11 @@ sequenceDiagram
     W->>DB: one atomic RENAME TABLE, live to prev and stage to live
     W->>FS: journal SWAPPING_FILES
     W->>UP: rename live entries to .prev-job, staged entries to live
-    W->>FS: journal SWITCHING_EPOCH
-    W->>FS: write new data-epoch
+    W->>FS: journal CLEARING_CACHE
+    W->>R: delete every cache key
     W->>FS: journal VERIFYING
     W->>API: GET /health/deep
-    API-->>W: database, schema and files ok, new epoch in use
+    API-->>W: database, schema and files ok
     W->>FS: journal COMMITTED
     W->>FS: remove gate.json
     end
@@ -427,7 +449,6 @@ sequenceDiagram
     W->>FS: archive shop_bkprev and .prev-job as a pre-restore backup
     W->>DB: drop shop_bkprev
     W->>UP: remove .prev-job
-    W->>R: delete cache keys of the old epoch, best effort
     W->>FS: delete journal, job succeeded
     end
 
@@ -439,7 +460,7 @@ Notes:
 - **Typed confirmation:** the admin types the backup ID and re-enters their password.
 - **The pre-restore backup** is the previous live state, turned into a normal backup after the fact. "Undo the restore" is simply restoring it. It costs no downtime because the data is already sitting in `_prev`.
 - **Accounts and devices:** by default the tables that say who can log in and which devices receive notifications are carried over from the live database into the stage database after the gate closes (section 6.7). Without this, a restore would bring back old admin passwords, log the admin out mid-operation and bring back push subscriptions that were removed since the backup. The option is turned off when restoring onto a different server. **[A4]**
-- **Deep health check** goes through the API's own connection pool, so it proves the *running API* works on the restored data: a query per core table, `alembic current == head`, and a sample of image files resolving on disk. Its response also reports the data epoch the API is using, which the worker compares with the one it just wrote (section 6.6). **[A3]**
+- **Deep health check** goes through the API's own connection pool, so it proves the *running API* works on the restored data: a query per core table, `alembic current == head`, and a sample of image files resolving on disk.
 
 ### 6.2 Restore state machine
 
@@ -458,13 +479,13 @@ stateDiagram-v2
     DRAINED --> SWAPPING_DB
     DRAINED --> ABORTED: head mismatch or carry-over failed
     SWAPPING_DB --> SWAPPING_FILES: atomic rename done
-    SWAPPING_FILES --> SWITCHING_EPOCH: directory renames done
-    SWITCHING_EPOCH --> VERIFYING: new data epoch written
+    SWAPPING_FILES --> CLEARING_CACHE: directory renames done
+    CLEARING_CACHE --> VERIFYING: cache keys deleted
     VERIFYING --> COMMITTED: deep health check passed
 
     SWAPPING_DB --> ROLLING_BACK: error
     SWAPPING_FILES --> ROLLING_BACK: error
-    SWITCHING_EPOCH --> ROLLING_BACK: error
+    CLEARING_CACHE --> ROLLING_BACK: error
     VERIFYING --> ROLLING_BACK: check failed
 
     ROLLING_BACK --> ROLLED_BACK: reverse renames done and verified
@@ -518,7 +539,7 @@ flowchart TD
     ST -- SWAPPING_DB to VERIFYING --> RB[Make sure gate is closed,<br/>then roll back]
     RB --> RB1[Files: move entries back from .prev]
     RB1 --> RB2[Database: if prev has tables,<br/>run reverse RENAME]
-    RB2 --> RB3[Write a new data epoch, run deep health check]
+    RB2 --> RB3[Run deep health check]
     RB3 --> RBOK{All succeeded?}
     RBOK -- yes --> RBD[Open gate, job ROLLED_BACK] --> N
     RBOK -- no --> BL[ROLLBACK_BLOCKED: keep gate closed,<br/>alert, retry with backoff] --> RB
@@ -549,7 +570,6 @@ sequenceDiagram
     W->>FS: journal ROLLING_BACK with reason
     W->>UP: move entries back from .prev-job to live
     W->>DB: reverse atomic RENAME TABLE, prev to live
-    W->>FS: write a new data-epoch
     W->>API: GET /health/deep
     API-->>W: ok
     W->>FS: journal ROLLED_BACK
@@ -588,19 +608,24 @@ Three of the checks need care in this codebase.
 
 **The lockout guard** is v2's idea, adapted. `admins` has no `is_active` column here, so the test is that a row exists. With carry-over on, the live accounts are in the stage and the check passes whenever someone can log in today. With it off, a backup without accounts is refused in prepare. The CLI offers `--provision-default-admin`, which inserts the account from `ADMIN_USERNAME` and `ADMIN_PASSWORD` into the stage: the same account the API creates on a fresh start.
 
-### 6.6 Cache epoch
+### 6.6 Cache
 
-**[A3]** Redis holds whole API responses with no expiry and persists them to disk (`--appendonly yes`). The API runs without Redis when it is unreachable and reconnects on its own later. Flushing after a swap is therefore not enough: if Redis cannot be reached at that moment, the entries from before the restore are still there when it returns, and they would be served indefinitely. v3 treated a failed flush as a failed restore and rolled back. That is safe, but it makes Redis a hard dependency of every restore, including on installs that run without it.
+**[A3]** How the cache works in this codebase:
 
-v4 takes Redis off the critical path:
+- Redis holds copies of API responses and resolved image versions, under keys starting with `cache:`. Nothing else is stored in it; rate limiting does not use it.
+- Entries have no expiry. When data changes, the API deletes the affected entries, and they are rebuilt on the next request that needs them.
+- The shipped compose file starts Redis with `--appendonly yes`, so the cache is also written to disk and survives a Redis restart.
+- When Redis is unreachable the API serves everything from MySQL and reconnects on its own later.
 
-- `control/data-epoch` holds a random token. The API mixes it into the response and image-version key prefixes (`cache:resp:v1:<epoch>:…`) and re-reads it on the same 500 ms tick as the gate.
-- After the file swap the worker writes a new token (journal state `SWITCHING_EPOCH`). Every entry written before that moment is now unreachable, whether or not Redis can be contacted.
-- `/health/deep` returns the epoch the API is using. The worker opens the gate only once it matches, so no request is ever served under the old prefix. With `--api-down` there is no running API holding an old value.
-- A rollback writes another new token for the same reason.
-- Deleting the old epoch's keys is housekeeping. It runs in finalize and is retried by the worker until it succeeds (the pending list lives in `control/`). A failure there is a warning.
+After a restore every entry describes the old data, so all of them have to go. The restore does it like this:
 
-Without a readable `BACKUP_DIR` the API uses the fixed epoch `0`, which is today's behaviour.
+- **Before the gate closes**, preflight checks that Redis answers. If it does not, the restore is refused and nothing has changed. An install that runs without Redis sets `BACKUP_NO_REDIS=true`, and the step is skipped.
+- **After the file swap** (journal state `CLEARING_CACHE`), the worker deletes every key under `cache:` with `SCAN` and `DEL`. It does not use `FLUSHDB`, so a Redis shared with other applications is left alone. The gate is still closed, so no request can put an old entry back in between.
+- **If that fails**, for example because Redis stopped between preflight and this step, the restore rolls back. A rollback needs no cache step: the old entries match the old data again, and anything already deleted is rebuilt on demand.
+
+Stopping Redis instead of deleting keys does not work here. With persistence on, Redis reloads the cache from disk when it starts. And stopping it would mean giving the worker control over the Redis service (the Docker socket, or rights over a systemd unit), which is far more privilege than deleting keys.
+
+**Recommended: run Redis without persistence.** It holds nothing that cannot be rebuilt, so `--save "" --appendonly no` loses nothing. A Redis restart then empties the cache. This also closes a gap that exists today, independent of backups: data changed while the API cannot reach Redis deletes no entries, so stale responses can be served once Redis returns. Phase 0 makes this change to the compose file.
 
 ### 6.7 Carry-over tables
 
@@ -675,7 +700,6 @@ Stale gate protection, for a `gate.json` with no journal behind it (for example 
 - **Startup:** `docker-entrypoint.sh` waits while a journal is in a mid-swap state before running `alembic upgrade head`, so an API restart cannot migrate a database that is being swapped.
 - **Deploy during restore:** just before the swap, the worker re-checks that the live database's Alembic revision equals the stage's. If a deploy migrated the live database during prepare, the restore aborts with nothing changed.
 - **Static files:** the uploads mount in `app/api/endpoints/system_config.py` is hard-coded to `/app/uploads` and serves everything in it, while uploads are written to `UPLOAD_FOLDER`. The mount changes to the configured upload directory, so that an install without Docker serves the directory the engine backs up, and it stops serving dot-entries. **[A9]**
-- **Cache keys** include the data epoch (section 6.6). **[A3]**
 - **`migrations/env.py`** and its template get the `ALEMBIC_EXPECT_DB` guard (section 6.5). **[A2]**
 
 ### 7.5 Customer experience
@@ -720,14 +744,15 @@ All under `/api/v1`, admin-only via the existing cookie auth, except where noted
 | `PATCH` | `/admin/backups/{id}` | Set `label` or `pinned` |
 | `POST` | `/admin/backups/{id}/verify` | Start a checksum or drill verification |
 | `POST` | `/admin/backups/{id}/restore` | Start a restore `{confirm, password, keep_admin_accounts}` |
-| `POST` | `/admin/backups/{id}/offsite` | Run the off-site copy for this backup now **[A10]** |
-| `GET` | `/admin/backups/{id}/download` | Stream the archive (later phase) |
+| `POST` | `/admin/backups/{id}/offsite` | Run the off-site hook for this backup now **[A10]** |
+| `GET` | `/admin/backups/{id}/download` | Stream the backup as one file, encrypted when configured **[A10]** |
 | `POST` | `/admin/backups/import` | Upload an archive (later phase) |
 | `GET` / `PUT` | `/admin/backups/settings` | Schedule and retention |
 | `GET` | `/admin/backups/jobs/current` | Progress of the running job; gate-exempt |
 | `GET` | `/admin/backups/jobs` | Job history |
 | `POST` | `/admin/backups/jobs/{id}/cancel` | Cancel; allowed only before the gate closes |
 | `GET` | `/admin/backups/worker` | Worker heartbeat and preflight status |
+| `GET` | `/admin/backups/audit` | Read the audit log, newest first **[A7]** |
 | `GET` | `/system/maintenance` | **Public.** `{maintenance, retry_after}`; gate-exempt |
 | `GET` | `/health/deep` | Internal; used by the worker |
 
@@ -743,8 +768,10 @@ python -m app.backup.cli restore <id> [--api-down] [--no-keep-admins] [--provisi
 python -m app.backup.cli status
 python -m app.backup.cli doctor        # inspect and resolve NEEDS_ATTENTION
 python -m app.backup.cli preflight
-python -m app.backup.cli offsite <id>  # run the off-site copy now
-python -m app.backup.cli import <file> # register an archive fetched from elsewhere
+python -m app.backup.cli setup-db      # create the backup MySQL user and its grants [A7]
+python -m app.backup.cli export <id> [--out PATH]     # one file, encrypted when configured
+python -m app.backup.cli offsite <id>                 # run the off-site hook now
+python -m app.backup.cli import <file> [--identity KEYFILE]  # register a copy fetched from elsewhere
 python -m app.backup.cli gate close|open
 ```
 
@@ -757,7 +784,8 @@ Under `/admin/advanced/backups`:
 - **List:** date, type, label, size, verification badge, pin; multi-select delete.
 - **Create:** button with optional label; live progress.
 - **Schedule:** times, days, retention, verify-after-backup.
-- **Off-site:** per backup whether a copy was sent, failed or never attempted; a "send now" action; a standing warning when no off-site command is configured. **[A10]**
+- **Copies:** a download action per backup; when a hook is configured, per backup whether it ran, failed or never ran, and a "send now" action; a dismissible notice when neither has happened for a while. **[A10]**
+- **Audit log:** read-only list of every action, filterable by type. **[A7]**
 - **Restore:** dialog showing backup date, app version, how many orders were created since that backup, the keep-admin-accounts option, typed confirmation and password.
 - **Progress:** phase stepper (Prepare → Gate → Swap → Verify → Finalize) polling `jobs/current`.
 - **Worker offline banner** when the heartbeat is stale.
@@ -766,19 +794,47 @@ Under `/admin/advanced/backups`:
 
 ## 9. Deployment
 
-### 9.1 Database privileges
+### 9.1 Database access
 
-The app's DB user needs full rights on three helper databases (only one job runs at a time). Their names default to the live name plus a suffix and can be set with `BACKUP_STAGE_DB`, `BACKUP_PREV_DB` and `BACKUP_VERIFY_DB`, because hosting panels often force their own prefix on database names. **[A7]**
+**[A7]** A restore loads the backup into a scratch database next to the live one, swaps the two by rename and keeps the old tables in a second one until the restore is final. A third is used for restore rehearsals. The worker creates and drops these three itself:
 
-```sql
-GRANT ALL PRIVILEGES ON `<DB_NAME>_bkstage`.*  TO '<DB_USER>'@'%';
-GRANT ALL PRIVILEGES ON `<DB_NAME>_bkprev`.*   TO '<DB_USER>'@'%';
-GRANT ALL PRIVILEGES ON `<DB_NAME>_bkverify`.* TO '<DB_USER>'@'%';
-```
+| Database | Holds | Exists |
+|---|---|---|
+| `<DB_NAME>_bkstage` | The backup, loaded and migrated while the shop is live | From the start of a restore until the swap empties it |
+| `<DB_NAME>_bkprev` | The old live tables after the swap, so undo is a rename back | Until the restore is finalized |
+| `<DB_NAME>_bkverify` | A rehearsal copy of a backup | For the length of a drill |
 
-The compose file creates only `MYSQL_DATABASE`, grants `MYSQL_USER` rights on that database alone and mounts no init directory. So this is a one-time step run as root on every install, new or existing, and `preflight` prints the exact statements for the configured names. New Docker installs can take it from a script in `/docker-entrypoint-initdb.d`, which MySQL runs only when the data volume is first created.
+The names can be changed with `BACKUP_STAGE_DB`, `BACKUP_PREV_DB` and `BACKUP_VERIFY_DB`.
 
-Where the host cannot provide extra databases, creating, scheduling, checksum-verifying and shipping backups off-site all still work. Restore from the panel and the drill are disabled, and preflight says why. There is deliberately no in-place fallback: it would bring back exactly the failure mode this design exists to remove.
+**Why a one-time step is needed.** The API connects as an ordinary MySQL user with rights on the live database only. In the shipped compose file that is `MYSQL_USER`, which MySQL grants rights on `MYSQL_DATABASE` alone. Such a user cannot create a second database. Someone with MySQL administrator rights therefore grants them once per install. This is the same for Docker and non-Docker installs; what matters is having an administrator account on MySQL.
+
+**A separate user for the worker.** The worker connects as its own MySQL user, `BACKUP_DB_USER`. The API, which faces the internet, keeps exactly the rights it has today. Only the worker can touch the helper databases.
+
+| On | Privileges | Why |
+|---|---|---|
+| `<DB_NAME>.*` | `SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, LOCK TABLES, SHOW VIEW, TRIGGER` | Dump the live database, carry over the account tables, rename tables in and out |
+| each helper database `.*` | `SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, LOCK TABLES, CREATE TEMPORARY TABLES` | Load a dump, run migrations, rename, drop the database afterwards |
+| anything else | nothing | No global privileges, no `GRANT OPTION`, no `CREATE USER`, no `FILE`, no `PROCESS`, no other databases |
+
+All grants are database-level. Table-level grants would not follow a table when it is renamed into another database. The swap test on 8.0.46 ran with `ALL PRIVILEGES` on these databases; phase 0 confirms the narrower list above is enough.
+
+**`cli setup-db`** does the one-time step:
+
+1. It asks for a MySQL administrator login. The password is used for this run only and is never stored or logged.
+2. It prints the exact SQL it is about to run and asks for confirmation.
+3. It creates `BACKUP_DB_USER` with `BACKUP_DB_PASSWORD` if the user does not exist, and grants the privileges above.
+4. It tests the result as the new user: create, rename and drop a table across the helper databases, without touching live tables.
+5. It reports anything that differs from the expected grants, including privileges the user has beyond them.
+
+It is safe to run again. `--print-sql` prints the statements without running anything, for admins who would rather run them by hand.
+
+**Audit.**
+
+- `control/audit.log` gets one line per action: backups created, verified, deleted, downloaded, restored or sent off-site; settings changed; `setup-db` runs. Each line records who, from which IP, when, what, and the result. The file is append-only, rotated by size, and never touched by retention. Admins read it in the panel.
+- Each job's log records every database-level statement the worker issues (`CREATE DATABASE`, `DROP DATABASE`, `RENAME TABLE`).
+- Because the worker has its own MySQL user, MySQL's own logs and `SHOW PROCESSLIST` attribute its activity to that user. MySQL Community has no audit plugin. Servers that have one (MySQL Enterprise, Percona Server, MariaDB) can filter on that user.
+
+**When the grants are missing**, preflight says what is missing and prints the command that fixes it. Backups keep running; restore and drills are unavailable until it is fixed. There is deliberately no in-place fallback: it would bring back exactly the failure mode this design exists to remove.
 
 ### 9.2 Tools
 
@@ -798,7 +854,7 @@ The manifest records the tool that wrote each dump (`dump_tool`), and the engine
     image: <same image as api>
     entrypoint: ["python", "-m", "app.backup.worker"]
     restart: unless-stopped
-    environment: [same DB_*, REDIS_*, VAPID_*, UPLOAD_FOLDER as api, BACKUP_DIR=/app/backups, BACKUP_API_URL=http://api:8000]
+    environment: [DB_HOST, DB_PORT, DB_NAME, BACKUP_DB_USER, BACKUP_DB_PASSWORD, REDIS_*, VAPID_*, UPLOAD_FOLDER, BACKUP_DIR=/app/backups, BACKUP_API_URL=http://api:8000]
     volumes:
       - ./uploads:/app/uploads
       - ./backups:/app/backups
@@ -808,26 +864,27 @@ The manifest records the tool that wrote each dump (`dump_tool`), and the engine
 
 The `api` service gains `./backups:/app/backups` and `BACKUP_DIR`.
 
-**[A13]** The `backend` network is declared `internal: true`, so a container attached only to it has no route out of the host. The worker sends two things out: web push alerts to admins, and the off-site copy. It therefore joins a second, ordinary bridge network (`egress`) and publishes no ports. It also needs the VAPID keys for the push alerts and the API's internal address for the deep health check, and, when used, `BACKUP_OFFSITE_COMMAND`, `BACKUP_EXPORT_RECIPIENT` and whatever credentials the command reads (for example an rclone configuration mounted read-only).
+**[A13]** The `backend` network is declared `internal: true`, so a container attached only to it has no route out of the host. The worker sends out web push alerts to admins, and runs the off-site hook when one is configured. It therefore joins a second, ordinary bridge network (`egress`) and publishes no ports. It also needs the VAPID keys for the push alerts and the API's internal address for the deep health check, and, when used, `BACKUP_OFFSITE_COMMAND`, `BACKUP_ENCRYPT_RECIPIENT` and whatever credentials the command reads (for example an rclone configuration mounted read-only).
 
 The worker does not run `docker-entrypoint.sh`, so no `alembic.ini` is generated in its container. The engine builds its Alembic configuration in code (section 6.5).
 
 ### 9.4 Without Docker
 
-A second systemd unit running `python -m app.backup.worker` with the same environment file as the API. `BACKUP_DIR` and `UPLOAD_FOLDER` are ordinary directories.
+A second systemd unit running `python -m app.backup.worker` with the same environment file as the API plus the `BACKUP_*` settings. `BACKUP_DIR` and `UPLOAD_FOLDER` are ordinary directories. The worker uses the host's network, so the network change of section 9.3 does not apply.
 
 ### 9.5 Preflight
 
 Run on worker start, before every job, and by `cli preflight`:
 
 - `mysqldump` and `mysql` present, MySQL client, compatible version
-- privileges on the three helper databases
+- the worker's MySQL user has the grants of section 9.1, and no more
+- Redis answers, unless `BACKUP_NO_REDIS=true` (restore only)
 - no triggers or views in the live schema
 - `BACKUP_DIR`: writable, supports `flock`, atomic rename and `fsync` (self-test)
 - upload root writable; a test rename inside it succeeds
 - the upload directory the engine sees is the one the API writes to and serves
 - exactly one live API process (restore only)
-- `age` present when `BACKUP_EXPORT_RECIPIENT` is set; a warning when no off-site command is configured
+- `age` present when `BACKUP_ENCRYPT_RECIPIENT` is set
 - free disk space: backups need ~1.2× (dump + uploads); restores need ~1× uploads on the upload filesystem and ~2× database size in MySQL's data directory
 
 ---
@@ -839,9 +896,10 @@ Run on worker start, before every job, and by `cli preflight`:
 - Backup IDs are validated against a strict pattern before touching the filesystem.
 - Archive extraction rejects absolute paths, `..`, symlinks, hard links and device nodes, and enforces a size ceiling.
 - Start-job endpoints are rate limited with the existing `slowapi` limiter.
-- Every job records who started it, from which IP, and when.
-- The off-site command and the export key come from the environment only. No API call and no file in `BACKUP_DIR` can change what gets executed. **[A10]**
-- Copies that leave the server are encrypted to a public key. The private key is never stored on the server.
+- Every action is recorded in the audit log: who, from which IP, when, what, and the result (section 9.1). **[A7]**
+- The worker connects to MySQL as its own user with database-level grants only; the API's rights do not change. **[A7]**
+- The off-site command and the encryption key come from the environment only. No API call and no file in `BACKUP_DIR` can change what gets executed. **[A10]**
+- When encryption is configured, files that leave the server are encrypted to a public key. The private key is never stored on the server.
 - The signature-only authentication of section 7.2 applies to one read-only path, and only while the gate is closed and the database is unreachable. **[A6]**
 
 ---
@@ -849,7 +907,7 @@ Run on worker start, before every job, and by `cli preflight`:
 ## 11. Observability and alerts
 
 - **Prometheus** (existing `/metrics`): `backup_last_success_timestamp`, `backup_last_duration_seconds`, `backup_last_size_bytes`, `backup_worker_heartbeat_timestamp`, `backup_offsite_last_success_timestamp`, `restore_state`, `maintenance_gate_closed`.
-- **Web push to admins** (existing push infrastructure) on: backup failed, verification failed, off-site copy failed or overdue, restore finished, restore rolled back, rollback blocked, worker needs attention.
+- **Web push to admins** (existing push infrastructure) on: backup failed, verification failed, off-site hook failed or overdue, restore finished, restore rolled back, rollback blocked, worker needs attention.
 - At restore start the worker copies the admin push endpoints into the journal, so it can still alert when the database is unreachable.
 - Structured logs with the job ID on every line.
 
@@ -857,9 +915,10 @@ Run on worker start, before every job, and by `cli preflight`:
 
 ## 12. Known limits
 
-- **Backups on the same disk** do not survive a disk failure. The off-site copy (section 5.4) is in phase 4 of the plan for that reason, and an install without `BACKUP_OFFSITE_COMMAND` carries a standing warning. **[A10]**
-- **Restore needs three extra databases** on the same MySQL server (section 9.1). An install that cannot have them gets backups but no restore from the panel. **[A7]**
-- **The export private key** is the owner's to keep. Losing it makes off-site copies unreadable; local backups are unaffected.
+- **Backups on the same disk** do not survive a disk failure. Copying them elsewhere is the administrator's job; section 5.4 lists what the service offers to help. **[A10]**
+- **Restore needs a one-time MySQL administrator step** (section 9.1). Until it is done, backups work and restore does not. **[A7]**
+- **Restore needs Redis to answer**, unless the install runs without Redis (section 6.6). **[A3]**
+- **The encryption private key**, when used, is the owner's to keep. Losing it makes encrypted copies unreadable; local backups are unaffected.
 - **Data created after the chosen backup** (orders, push subscriptions) is not in the restored state. It is preserved in the pre-restore backup, and the restore dialog says how many orders are affected.
 - **Rollback cannot outrun a dead dependency.** If MySQL or the upload filesystem is unavailable mid-swap, the shop stays in maintenance until it returns.
 - **A human deleting `_prev` data mid-swap** removes the only copy of the previous state. The engine detects this and parks in `NEEDS_ATTENTION`; it cannot recreate the data.

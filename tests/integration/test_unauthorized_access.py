@@ -1,5 +1,7 @@
 """Test unauthorized access to protected endpoints"""
 
+import re
+
 import requests
 import pytest
 from typing import Dict, Any
@@ -143,6 +145,41 @@ class TestUnauthorizedAccess:
             assert any(msg in response_text for msg in ["Not authenticated", "Not authorized", "Forbidden", "Unauthorized"]), (
                 f"Response should indicate authentication required: {response_text}"
             )
+
+
+# Requests that change data and are open to visitors on purpose.
+PUBLIC_WRITES = {
+    ("POST", "/api/v1/auth/login"),
+    ("POST", "/api/v1/auth/refresh"),
+    ("POST", "/api/v1/orders/"),
+    ("POST", "/api/v1/push/subscribe"),
+    ("DELETE", "/api/v1/push/subscribe"),
+}
+
+
+def test_every_write_needs_a_login():
+    """Every address that changes data answers 401 without a login, unless PUBLIC_WRITES names it."""
+    schema = requests.get(f"{API_BASE_URL}/openapi.json", timeout=30)
+    assert schema.status_code == 200, "The test server must run with ENABLE_OPENAPI_DOCS=true"
+
+    writes = {
+        (method.upper(), path)
+        for path, operations in schema.json()["paths"].items()
+        for method in operations
+        if method in ("post", "put", "patch", "delete")
+    }
+    # Also fails when the list of addresses comes back empty.
+    assert PUBLIC_WRITES <= writes, f"Not in the API: {sorted(PUBLIC_WRITES - writes)}"
+
+    open_to_all = []
+    for method, path in sorted(writes - PUBLIC_WRITES):
+        # An id that doesn't exist, so that an unprotected address changes nothing.
+        url = API_BASE_URL + re.sub(r"\{[^}]+\}", "999999", path)
+        response = requests.request(method, url, timeout=30)
+        if response.status_code != 401:
+            open_to_all.append(f"{method} {path} answered {response.status_code}")
+
+    assert not open_to_all, "These change data without a login:\n" + "\n".join(open_to_all)
 
 
 class TestPublicEndpoints:

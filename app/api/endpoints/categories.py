@@ -54,6 +54,7 @@ router = APIRouter()
         }
     }},
     400: {"description": "Bad request, e.g., invalid file format or size"},
+    401: {"description": "Unauthorized - authentication required"},
     404: {"description": "Category not found"},
     422: {"description": "Validation error"},
     500: {"description": "Internal server error"}
@@ -61,6 +62,7 @@ router = APIRouter()
 def upload_category_image(
     category_id: int = Path(..., gt=0, description="The ID of the category to upload an image for"),
     file: UploadFile = File(..., description="The image file to upload (JPEG, PNG, or GIF, max 25MB)"),
+    current_admin: Admin = Depends(get_current_admin_from_cookie),
     db: Session = Depends(get_db)
 ):
     """Upload an image for a specific category
@@ -537,6 +539,7 @@ def update_category_endpoint(
 @router.patch("/{category_id}", response_model=Category, responses={
     200: {"description": "Category updated successfully"},
     400: {"description": "Bad request, e.g., duplicate category name or invalid image"},
+    401: {"description": "Unauthorized - authentication required"},
     404: {"description": "Category not found"},
     422: {"description": "Validation error"},
     500: {"description": "Internal server error"}
@@ -547,6 +550,7 @@ def patch_category_endpoint(
     order_index: Optional[int] = Form(None, ge=1, le=127, description="Manual ordering index (1-127), unique"),
     primary_image: Optional[UploadFile] = File(None, description="Image file for the category"),
     clear_image: bool = Form(False, description="If true, will clear the image and use placeholder"),
+    current_admin: Admin = Depends(get_current_admin_from_cookie),
     db: Session = Depends(get_db)
 ):
     """Partially update an existing category (PATCH - only update provided fields)

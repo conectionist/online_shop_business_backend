@@ -578,7 +578,8 @@ class CategoryTestUtils(EntityTestUtils):
             image_content = get_test_image_content()
             files = {'file': ('test_image.jpg', image_content, 'image/jpeg')}
             
-            upload_response = requests.post(
+            upload_response = auth_utils.make_authenticated_request(
+                "POST",
                 f"{self.base_url}/{entity_id}/image",
                 files=files
             )
@@ -814,7 +815,8 @@ def test_category_invalid_image_uploads():
         # Test with invalid file type (plain text as fake image)
         text_file = BytesIO(b"This is not an image")
         files = {"file": ("test.txt", text_file, "text/plain")}
-        invalid_type_response = requests.post(
+        invalid_type_response = auth_utils.make_authenticated_request(
+            "POST",
             f"{category_utils.base_url}/{category_id}/image",
             files=files
         )
@@ -830,7 +832,8 @@ def test_category_invalid_image_uploads():
         non_existent_id = 99999  # Assuming this ID doesn't exist
         test_image = get_test_image_content()
         files = {"file": ("test_image.jpg", test_image, "image/jpeg")}
-        not_found_response = requests.post(
+        not_found_response = auth_utils.make_authenticated_request(
+            "POST",
             f"{category_utils.base_url}/{non_existent_id}/image",
             files=files
         )
